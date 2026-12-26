@@ -22,6 +22,7 @@ mod sshroute;
 mod store;
 mod tunnel;
 mod update;
+mod vpn_profiles;
 mod wgconf;
 
 use forwarder::{Forwarder, Upstream};
@@ -30,6 +31,7 @@ use route::{
     RoutePref,
 };
 use serde::Serialize;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use store::{Account, AltProfileMeta, Store, VpnProfileMeta, MANUAL_PASSWORD_KEY};
@@ -266,6 +268,11 @@ struct AppState {
     /// route action or long stable connection. Capped so a flapping
     /// tunnel ends in an honest Failed state instead of looping.
     reconnect_attempts: Mutex<u32>,
+    /// Profile ids that already failed in the current failover chain.
+    /// Cleared by any user route request and by a long stable
+    /// connection — not by a mere successful connect, or two flapping
+    /// servers would hand the route back and forth forever.
+    failover_tried: Mutex<HashSet<String>>,
     leak_port: u16,
     locked: Mutex<bool>,
     lock_attempts: Mutex<u32>,
@@ -340,6 +347,9 @@ struct ProfileSnapshot {
     /// Stored config missing/undecryptable: UI offers Re-import
     /// instead of a Try again that can never succeed.
     needs_reimport: bool,
+    /// Exit country (ISO alpha-2) for the country picker; None when
+    /// the profile name/endpoint does not say.
+    country: Option<&'static str>,
 }
 
 #[derive(Clone, Serialize)]
@@ -410,6 +420,7 @@ struct Snapshot {
     active_account_id: Option<String>,
     profiles: Vec<ProfileSnapshot>,
     selected_profile_id: Option<String>,
+    auto_failover: bool,
     route: RoutePref,
     /// Whether turning "no VPN/proxy mode" off restores a
     /// remembered previous route. A boolean only: the remembered
@@ -1013,10 +1024,12 @@ fn snapshot(app: &AppHandle) -> Snapshot {
             .iter()
             .map(|meta| ProfileSnapshot {
                 needs_reimport: store.profile_needs_reimport(&meta.id),
+                country: vpn_profiles::country_code(meta),
                 meta: meta.clone(),
             })
             .collect(),
         selected_profile_id: store.state.selected_profile_id.clone(),
+        auto_failover: store.state.auto_failover,
         route: store.state.route.clone(),
         can_restore_previous_route: store.state.has_restorable_previous_route(),
         no_vpn_off_connects_vpn_profile: store.state.no_vpn_off_falls_back_to_vpn(),
@@ -2965,18 +2978,39 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
             let handled = state.route_gate.run_if_current(generation, || {
                 state.forwarder.set_mode(Upstream::Blocked);
                 hide_account_webviews(app);
+                // Once failover has started, a failed server is not
+                // retried: move straight on to the next one.
+                let locked = *state.locked.lock().unwrap();
+                let failing_over = !state.failover_tried.lock().unwrap().is_empty();
+                if !locked && failing_over && try_failover(app, &pref, &message) {
+                    return;
+                }
                 // A failed auto-reconnect attempt is not the end of the
                 // budget: schedule the next attempt (capped) instead of
                 // landing in Failed after "attempt 1 of 3".
                 if was_reconnecting
+                    && !failing_over
                     && !pref.is_direct()
-                    && !*state.locked.lock().unwrap()
+                    && !locked
                     && schedule_auto_reconnect(app, &pref, &message)
                 {
                     return;
                 }
+                if !locked && !failing_over && try_failover(app, &pref, &message) {
+                    return;
+                }
                 set_phase(app, Event::Failed);
-                set_message(app, Some(message));
+                let tried = state.failover_tried.lock().unwrap().len();
+                set_message(
+                    app,
+                    Some(if tried > 1 {
+                        format!(
+                            "None of the {tried} servers in this country connected. Account traffic stays blocked. Last error: {message}"
+                        )
+                    } else {
+                        message
+                    }),
+                );
             });
             if handled.is_some() {
                 emit_state(app);
@@ -3041,6 +3075,11 @@ fn request_route_decided_if(
     // start + probes can take tens of seconds; pages must not
     // keep loading on the old route meanwhile).
     let register = |pref: &RoutePref| {
+        // Only automatic reconnect/failover passes a generation; any
+        // other request is a fresh start for the failover chain.
+        if expected.is_none() {
+            state.failover_tried.lock().unwrap().clear();
+        }
         {
             let mut store = state.store.lock().unwrap();
             store.state.apply_route_preference(pref.clone());
@@ -4718,22 +4757,49 @@ fn config_hash(text: &str) -> String {
     format!("{hash:016x}")
 }
 
-fn import_profile_inner(
-    app: &AppHandle,
-    provider: String,
-    name: String,
-    text: String,
-    target_profile_id: Option<String>,
-) -> Result<Snapshot, String> {
-    if text.len() > MAX_CONF_BYTES {
-        return Err(
-            "That file is too large to be a WireGuard .conf (limit 256 KB). Pick the config file your provider gave you."
-                .to_string(),
-        );
+/// A profile written to the vault and the in-memory list. The caller
+/// still has to persist state and decide the selection.
+struct StoredProfile {
+    id: String,
+    full_tunnel: bool,
+}
+
+enum ImportError {
+    /// The same config already belongs to another profile.
+    Duplicate(String),
+    Rejected(String),
+}
+
+impl ImportError {
+    fn into_message(self) -> String {
+        match self {
+            ImportError::Duplicate(message) | ImportError::Rejected(message) => message,
+        }
     }
-    let parsed = wgconf::parse_wireguard_conf(&text).map_err(|e| e.0)?;
+}
+
+const CONF_TOO_LARGE_MESSAGE: &str = "That file is too large to be a WireGuard .conf (limit 256 KB). Pick the config file your provider gave you.";
+
+fn store_profile(
+    store: &mut Store,
+    provider: &str,
+    name: &str,
+    text: &str,
+    target_profile_id: Option<&str>,
+) -> Result<StoredProfile, ImportError> {
+    if text.len() > MAX_CONF_BYTES {
+        return Err(ImportError::Rejected(CONF_TOO_LARGE_MESSAGE.to_string()));
+    }
+    let parsed = wgconf::parse_wireguard_conf(text).map_err(|e| ImportError::Rejected(e.0))?;
     let summary = wgconf::summarize(&parsed);
-    let hash = config_hash(&text);
+    let hash = config_hash(text);
+    if let Some(target) = target_profile_id {
+        if !store.state.profiles.iter().any(|p| p.id == target) {
+            return Err(ImportError::Rejected(
+                "That profile no longer exists.".to_string(),
+            ));
+        }
+    }
     // Decide what this import lands on:
     // - explicit Re-import target: overwrite that profile in place,
     //   keeping its id (and name unless the user typed a new one);
@@ -4741,78 +4807,94 @@ fn import_profile_inner(
     //   profile instead of refusing as a duplicate;
     // - same config as a healthy profile: refuse as a duplicate;
     // - otherwise: a brand-new profile.
-    let heal_target = {
-        let state = app.state::<AppState>();
-        let store = state.store.lock().unwrap();
-        if let Some(target) = &target_profile_id {
-            if !store.state.profiles.iter().any(|p| &p.id == target) {
-                return Err("That profile no longer exists.".to_string());
-            }
-        }
-        match store
-            .state
-            .profiles
-            .iter()
-            .find(|p| p.config_hash.as_deref() == Some(hash.as_str()))
+    let heal_target = match store
+        .state
+        .profiles
+        .iter()
+        .find(|p| p.config_hash.as_deref() == Some(hash.as_str()))
+    {
+        Some(existing)
+            if Some(existing.id.as_str()) != target_profile_id
+                && !store.profile_needs_reimport(&existing.id) =>
         {
-            Some(existing)
-                if Some(existing.id.as_str()) != target_profile_id.as_deref()
-                    && !store.profile_needs_reimport(&existing.id) =>
-            {
-                return Err(format!(
-                    "This exact config is already imported as \u{201c}{}\u{201d}. Select it in the profile list instead of importing it again.",
-                    existing.name
-                ));
-            }
-            Some(existing)
-                if target_profile_id.is_none()
-                    || target_profile_id.as_deref() == Some(existing.id.as_str()) =>
-            {
-                Some(existing.id.clone())
-            }
-            Some(existing) => {
-                // Same config already belongs to another profile
-                // that needs re-import; landing it on the explicit
-                // target would duplicate the config across profiles.
-                return Err(format!(
-                    "This exact config already belongs to \u{201c}{}\u{201d}. Re-import it onto that profile instead.",
-                    existing.name
-                ));
-            }
-            None => target_profile_id.clone(),
+            return Err(ImportError::Duplicate(format!(
+                "This exact config is already imported as \u{201c}{}\u{201d}. Select it in the profile list instead of importing it again.",
+                existing.name
+            )));
         }
+        Some(existing)
+            if target_profile_id.is_none() || target_profile_id == Some(existing.id.as_str()) =>
+        {
+            Some(existing.id.clone())
+        }
+        Some(existing) => {
+            // Same config already belongs to another profile
+            // that needs re-import; landing it on the explicit
+            // target would duplicate the config across profiles.
+            return Err(ImportError::Duplicate(format!(
+                "This exact config already belongs to \u{201c}{}\u{201d}. Re-import it onto that profile instead.",
+                existing.name
+            )));
+        }
+        None => target_profile_id.map(str::to_string),
     };
-    let profile_id = heal_target.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let (route_is_vpn, persisted) = {
+    let id = heal_target.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    // The vault write comes first: if it fails, nothing in memory has
+    // changed yet and the error is clean.
+    store.vault_put(&id, text).map_err(ImportError::Rejected)?;
+    if let Some(existing) = store.state.profiles.iter_mut().find(|p| p.id == id) {
+        existing.provider = wgconf::sanitize_name(provider, "WireGuard");
+        existing.endpoint_host = summary.endpoint_host.clone();
+        existing.endpoint_port = summary.endpoint_port;
+        existing.config_hash = Some(hash);
+        if !name.trim().is_empty() {
+            existing.name = wgconf::sanitize_name(name, "VPN profile");
+        }
+    } else {
+        store.state.profiles.push(VpnProfileMeta {
+            id: id.clone(),
+            name: wgconf::sanitize_name(name, "VPN profile"),
+            provider: wgconf::sanitize_name(provider, "WireGuard"),
+            endpoint_host: summary.endpoint_host.clone(),
+            endpoint_port: summary.endpoint_port,
+            config_hash: Some(hash),
+        });
+    }
+    Ok(StoredProfile {
+        id,
+        full_tunnel: summary.full_tunnel,
+    })
+}
+
+fn import_profile_inner(
+    app: &AppHandle,
+    provider: String,
+    name: String,
+    text: String,
+    target_profile_id: Option<String>,
+) -> Result<Snapshot, String> {
+    let (route_is_vpn, full_tunnel, persisted) = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
-        // A vault failure before any in-memory change is a clean
-        // error; a save failure after the selection change is
-        // not — the reconnect below must still run so the old
+        let stored = store_profile(
+            &mut store,
+            &provider,
+            &name,
+            &text,
+            target_profile_id.as_deref(),
+        )
+        .map_err(ImportError::into_message)?;
+        store.state.selected_profile_id = Some(stored.id);
+        // A save failure after the selection change is not a clean
+        // error: the reconnect below must still run so the old
         // tunnel does not keep carrying traffic under the new
         // selection, and only then is the error reported.
-        store.vault_put(&profile_id, &text)?;
-        if let Some(existing) = store.state.profiles.iter_mut().find(|p| p.id == profile_id) {
-            existing.provider = wgconf::sanitize_name(&provider, "WireGuard");
-            existing.endpoint_host = summary.endpoint_host.clone();
-            existing.endpoint_port = summary.endpoint_port;
-            existing.config_hash = Some(hash);
-            if !name.trim().is_empty() {
-                existing.name = wgconf::sanitize_name(&name, "VPN profile");
-            }
-        } else {
-            store.state.profiles.push(VpnProfileMeta {
-                id: profile_id.clone(),
-                name: wgconf::sanitize_name(&name, "VPN profile"),
-                provider: wgconf::sanitize_name(&provider, "WireGuard"),
-                endpoint_host: summary.endpoint_host.clone(),
-                endpoint_port: summary.endpoint_port,
-                config_hash: Some(hash),
-            });
-        }
-        store.state.selected_profile_id = Some(profile_id);
         let persisted = store.save_state();
-        (matches!(store.state.route, RoutePref::Vpn), persisted)
+        (
+            matches!(store.state.route, RoutePref::Vpn),
+            stored.full_tunnel,
+            persisted,
+        )
     };
     if route_is_vpn {
         // The imported profile is now selected; reconnect through it
@@ -4826,15 +4908,142 @@ fn import_profile_inner(
         refresh_isolation(app, true);
     }
     record_activity(app, "profile-import", None, "wireguard");
-    if !summary.full_tunnel {
-        toast(
-            app,
-            "Note: this config does not route all traffic (AllowedIPs is not 0.0.0.0/0).",
-        );
+    if !full_tunnel {
+        toast(app, NOT_FULL_TUNNEL_MESSAGE);
     }
     emit_state(app);
     persisted?;
     Ok(snapshot(app))
+}
+
+const NOT_FULL_TUNNEL_MESSAGE: &str =
+    "Note: this config does not route all traffic (AllowedIPs is not 0.0.0.0/0).";
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchImportFailure {
+    file: String,
+    reason: String,
+}
+
+/// Outcome of a multi-file import: names only, never config contents.
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchImportResult {
+    saved: Vec<String>,
+    skipped: Vec<String>,
+    failed: Vec<BatchImportFailure>,
+}
+
+/// Import several .conf files at once, each named after its file. A
+/// bad file is reported and never stops the others. Unlike a single
+/// import this leaves the selected profile (and a live tunnel) alone:
+/// there is no one obvious profile to switch to.
+#[tauri::command]
+async fn import_profiles(
+    app: AppHandle,
+    provider: String,
+    paths: Vec<String>,
+) -> Result<BatchImportResult, String> {
+    if paths.len() > vpn_profiles::MAX_BATCH_FILES {
+        return Err(format!(
+            "Too many files at once. Pick at most {} .conf files.",
+            vpn_profiles::MAX_BATCH_FILES
+        ));
+    }
+    // Read before taking the store lock: a slow disk or network folder
+    // must not freeze the rest of the app.
+    let files: Vec<(String, Result<String, String>)> = paths
+        .iter()
+        .map(|path| {
+            let text = match read_text_capped(path, MAX_CONF_BYTES) {
+                Ok(Some(text)) => Ok(text),
+                Ok(None) => Err(CONF_TOO_LARGE_MESSAGE.to_string()),
+                Err(e) => Err(format!("Could not read that file: {e}")),
+            };
+            (vpn_profiles::name_from_path(path), text)
+        })
+        .collect();
+    let mut result = BatchImportResult::default();
+    let mut all_full_tunnel = true;
+    let (selection_changed, persisted) = {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let mut first_id = None;
+        for (file, text) in files {
+            let stored = text.map_err(ImportError::Rejected).and_then(|text| {
+                if store.state.profiles.len() >= vpn_profiles::MAX_PROFILES {
+                    return Err(ImportError::Rejected(format!(
+                        "The limit of {} VPN profiles is reached. Delete some first.",
+                        vpn_profiles::MAX_PROFILES
+                    )));
+                }
+                // Healing a profile keeps the name the user gave it.
+                let hash = config_hash(&text);
+                let known = store
+                    .state
+                    .profiles
+                    .iter()
+                    .any(|p| p.config_hash.as_deref() == Some(hash.as_str()));
+                let name = if known {
+                    String::new()
+                } else {
+                    vpn_profiles::unique_name(&store.state.profiles, &file)
+                };
+                store_profile(&mut store, &provider, &name, &text, None)
+            });
+            match stored {
+                Ok(stored) => {
+                    all_full_tunnel &= stored.full_tunnel;
+                    first_id.get_or_insert(stored.id);
+                    result.saved.push(file);
+                }
+                Err(ImportError::Duplicate(_)) => result.skipped.push(file),
+                Err(ImportError::Rejected(reason)) => {
+                    result.failed.push(BatchImportFailure { file, reason });
+                }
+            }
+        }
+        let has_selection = store
+            .state
+            .selected_profile_id
+            .as_ref()
+            .is_some_and(|id| store.state.profiles.iter().any(|p| &p.id == id));
+        let selection_changed = !has_selection && first_id.is_some();
+        if selection_changed {
+            store.state.selected_profile_id = first_id;
+        }
+        let persisted = if result.saved.is_empty() {
+            Ok(())
+        } else {
+            store.save_state()
+        };
+        (selection_changed, persisted)
+    };
+    if selection_changed {
+        refresh_isolation(&app, true);
+    }
+    if !result.saved.is_empty() {
+        record_activity(&app, "profile-import", None, "wireguard");
+    }
+    if !all_full_tunnel {
+        toast(&app, NOT_FULL_TUNNEL_MESSAGE);
+    }
+    emit_state(&app);
+    persisted?;
+    Ok(result)
+}
+
+#[tauri::command]
+async fn set_auto_failover(app: AppHandle, enabled: bool) -> Result<Snapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        store.state.auto_failover = enabled;
+        store.save_state()?;
+    }
+    emit_state(&app);
+    Ok(snapshot(&app))
 }
 
 #[tauri::command]
@@ -4847,10 +5056,7 @@ async fn import_profile(
 ) -> Result<Snapshot, String> {
     let text = read_text_capped(&path, MAX_CONF_BYTES)
         .map_err(|e| format!("Could not read that file: {e}"))?
-        .ok_or_else(|| {
-            "That file is too large to be a WireGuard .conf (limit 256 KB). Pick the config file your provider gave you."
-                .to_string()
-        })?;
+        .ok_or_else(|| CONF_TOO_LARGE_MESSAGE.to_string())?;
     import_profile_inner(&app, provider, name, text, profile_id)
 }
 
@@ -7345,26 +7551,33 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
 }
 
 #[tauri::command]
-async fn pick_conf_file(app: AppHandle) -> Result<Option<String>, String> {
+async fn pick_conf_files(app: AppHandle, multiple: bool) -> Result<Vec<String>, String> {
     // Non-blocking picker with an explicit parent window so the dialog
     // reliably comes to the front on Windows instead of opening behind
     // the account webview.
-    let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<String>>();
     let mut builder = app
         .dialog()
         .file()
-        .set_title("Choose a WireGuard .conf file")
+        .set_title("Choose WireGuard .conf files")
         .add_filter("WireGuard config", &["conf", "txt"]);
     if let Some(window) = app.get_window("main") {
         builder = builder.set_parent(&window);
     }
-    builder.pick_file(move |file| {
-        let path = file
-            .and_then(|f| f.into_path().ok())
-            .map(|p| p.to_string_lossy().to_string());
-        let _ = tx.send(path);
-    });
-    tauri::async_runtime::spawn_blocking(move || rx.recv().unwrap_or(None))
+    let send = move |files: Vec<tauri_plugin_dialog::FilePath>| {
+        let paths = files
+            .into_iter()
+            .filter_map(|f| f.into_path().ok())
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        let _ = tx.send(paths);
+    };
+    if multiple {
+        builder.pick_files(move |files| send(files.unwrap_or_default()));
+    } else {
+        builder.pick_file(move |file| send(file.into_iter().collect()));
+    }
+    tauri::async_runtime::spawn_blocking(move || rx.recv().unwrap_or_default())
         .await
         .map_err(|e| format!("File picker failed: {e}"))
 }
@@ -7419,7 +7632,7 @@ fn handle_route_drop(app: &AppHandle, reason: &str, generation: u64) {
             // Done outside the gate: request_route takes it.
             return Drop::ReapplyDirect(pref);
         }
-        if !schedule_auto_reconnect(app, &pref, reason) {
+        if !schedule_auto_reconnect(app, &pref, reason) && !try_failover(app, &pref, reason) {
             set_phase(app, Event::Failed);
             set_message(
                 app,
@@ -7483,6 +7696,81 @@ fn schedule_auto_reconnect(app: &AppHandle, pref: &RoutePref, reason: &str) -> b
             let phase = state.machine.lock().unwrap().phase;
             (current_pref == pref && phase == Phase::Connecting).then_some(pref)
         });
+    });
+    true
+}
+
+/// The selected VPN server failed for good: move the route to the
+/// user's next server in the same country. Returns false when there is
+/// none left (or the setting is off), so the caller lands in Failed.
+///
+/// Call it inside the route gate, like `schedule_auto_reconnect`.
+/// Traffic stays blocked throughout, and the next server has to pass
+/// the same IP proof as any other connect.
+fn try_failover(app: &AppHandle, pref: &RoutePref, reason: &str) -> bool {
+    // Without a baseline IP the network itself is the problem; every
+    // other server would fail the same way.
+    if !matches!(pref, RoutePref::Vpn) || reason == NO_BASELINE_MESSAGE {
+        return false;
+    }
+    let state = app.state::<AppState>();
+    let next = {
+        let store = state.store.lock().unwrap();
+        if !store.state.auto_failover {
+            return false;
+        }
+        let Some(current) = store.state.selected_profile_id.clone() else {
+            return false;
+        };
+        let mut tried = state.failover_tried.lock().unwrap();
+        tried.insert(current.clone());
+        let next = vpn_profiles::next_server(&store.state.profiles, &current, |p| {
+            tried.contains(&p.id) || store.profile_needs_reimport(&p.id)
+        });
+        next.cloned()
+    };
+    let Some(next) = next else {
+        return false;
+    };
+    set_phase(app, Event::BeginConnect);
+    // The "Reconnecting" prefix keeps this notice up while the attempt
+    // runs (see apply_route).
+    set_message(
+        app,
+        Some(format!(
+            "Reconnecting through another server in the same country: \u{201c}{}\u{201d}. Account traffic stays blocked until the new IP is verified.",
+            next.name
+        )),
+    );
+    emit_state(app);
+    let app = app.clone();
+    let generation = state.route_gate.current();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if *app.state::<AppState>().locked.lock().unwrap() {
+            return;
+        }
+        // The selection changes inside the gate together with the
+        // generation bump, so a user picking another server or turning
+        // the VPN off meanwhile always wins. request_route persists it.
+        let requested = request_route_decided_if(app.clone(), Some(generation), move |state| {
+            if state.machine.lock().unwrap().phase != Phase::Connecting {
+                return None;
+            }
+            let mut store = state.store.lock().unwrap();
+            if !matches!(store.state.route, RoutePref::Vpn) {
+                return None;
+            }
+            // Deleted during the pause: retry the current server
+            // rather than stay in Connecting with nothing running.
+            if store.state.profiles.iter().any(|p| p.id == next.id) {
+                store.state.selected_profile_id = Some(next.id);
+            }
+            Some(RoutePref::Vpn)
+        });
+        if requested.is_some() {
+            refresh_isolation(&app, false);
+        }
     });
     true
 }
@@ -7552,6 +7840,7 @@ fn monitor_loop(app: AppHandle) {
                 // Five stable minutes earn a fresh reconnect budget.
                 if connected_ticks == 150 {
                     *state.reconnect_attempts.lock().unwrap() = 0;
+                    state.failover_tried.lock().unwrap().clear();
                 }
 
                 // Tunnel health. Process exit = proof of death.
@@ -7907,6 +8196,7 @@ pub fn run() {
                 forwarder: forwarder.clone(),
                 modal_open: Mutex::new(false),
                 reconnect_attempts: Mutex::new(0),
+                failover_tried: Mutex::new(HashSet::new()),
                 leak_port,
                 locked: Mutex::new(start_locked),
                 lock_attempts: Mutex::new(0),
@@ -8118,6 +8408,8 @@ pub fn run() {
             set_modal_open,
             import_profile,
             import_profile_text,
+            import_profiles,
+            set_auto_failover,
             select_profile,
             rename_profile,
             delete_profile,
@@ -8187,7 +8479,7 @@ pub fn run() {
             set_media_permission,
             revoke_media_permission,
             set_zoom,
-            pick_conf_file,
+            pick_conf_files,
             open_external,
             set_app_settings,
             set_lock_password,

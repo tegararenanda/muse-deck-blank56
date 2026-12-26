@@ -138,6 +138,10 @@ pub struct State {
     pub active_account_id: Option<String>,
     pub profiles: Vec<VpnProfileMeta>,
     pub selected_profile_id: Option<String>,
+    /// When the selected VPN server cannot connect, try the user's
+    /// other servers in the same country. Never crosses countries.
+    #[serde(default = "default_true")]
+    pub auto_failover: bool,
     pub route: RoutePref,
     /// Last non-direct route, remembered so turning "no VPN/proxy
     /// mode" off (Accounts panel) restores exactly what was in use
@@ -484,6 +488,7 @@ impl Default for State {
             active_account_id: None,
             profiles: Vec::new(),
             selected_profile_id: None,
+            auto_failover: true,
             route: RoutePref::Direct,
             previous_non_direct_route: None,
             theme: "auto".to_string(),

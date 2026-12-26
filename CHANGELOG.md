@@ -3,6 +3,20 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
+## Unreleased
+
+### Desktop
+
+- **Import many `.conf` files at once** (up to 50): each profile is
+  named after its file, configs already imported are skipped, and a
+  bad file is reported without stopping the others.
+- **Pick a country first**, then a server in it. The country comes
+  from the profile name, the same way as privacy isolation.
+- **Switch server** button and **automatic failover**: when a server
+  cannot connect, the next one in the same country is tried. Traffic
+  stays blocked meanwhile, the exit never moves to another country,
+  and the setting can be turned off.
+
 ## v0.5.0
 
 Everything since v0.4.0 (including the v0.4.1 Room & broadcast

@@ -493,7 +493,19 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     en: "No previous VPN/proxy route to restore. Pick one in the Internet route panel first.",
     id: "Tidak ada jalur VPN/proxy sebelumnya untuk dipulihkan. Pilih dulu di panel Jalur internet.",
   },
-  vpnProfile: { en: "VPN location / profile", id: "Lokasi / profil VPN" },
+  vpnProfile: { en: "VPN server / profile", id: "Server / profil VPN" },
+  vpnCountry: { en: "VPN country", id: "Negara VPN" },
+  unknownCountry: { en: "Unknown country", id: "Negara tidak dikenal" },
+  nextServer: { en: "Switch server in this country", id: "Ganti server di negara ini" },
+  autoFailover: { en: "If a server fails, try my other servers in the same country", id: "Kalau server gagal, coba server lain di negara yang sama" },
+  batchImportTitle: { en: "Import finished", id: "Impor selesai" },
+  batchSaved: { en: "{n} profiles saved.", id: "{n} profil tersimpan." },
+  batchSkipped: { en: "Already imported, skipped: {names}", id: "Sudah pernah diimpor, dilewati: {names}" },
+  batchFailed: { en: "Could not be imported:", id: "Gagal diimpor:" },
+  errTooManyFiles: { en: "Too many files at once. Pick at most 50 .conf files.", id: "Terlalu banyak file sekaligus. Pilih paling banyak 50 file .conf." },
+  errProfileLimit: { en: "The VPN profile limit is reached. Delete some profiles first.", id: "Batas jumlah profil VPN tercapai. Hapus beberapa profil dulu." },
+  msgFailover: { en: "Reconnecting through another server in the same country: “{name}”. Account traffic stays blocked until the new IP is verified.", id: "Menyambung ulang lewat server lain di negara yang sama: “{name}”. Trafik akun tetap diblokir sampai IP baru terverifikasi." },
+  msgFailoverExhausted: { en: "None of the {n} servers in this country connected. Account traffic stays blocked. Pick another country, try again, or switch to Direct.", id: "{n} server di negara ini gagal semua. Trafik akun tetap diblokir. Pilih negara lain, coba lagi, atau pindah ke Direct." },
   importConf: { en: "Import .conf", id: "Impor .conf" },
   howToConf: { en: "How to get a .conf", id: "Cara dapat .conf" },
   manualProxy: { en: "Or use a manual proxy", id: "Atau pakai proxy manual" },
@@ -783,8 +795,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     id: "Profil ini disimpan versi lama dan sudah tidak bisa dibuka. Pilih file .conf yang sama sekali saja — akan disimpan ulang dengan keychain yang sudah diperbaiki dan awet setelah restart. Nama profil dan pengaturan tetap.",
   },
   profileNamePlaceholder: {
-    en: "e.g. Australia — Sydney",
-    id: "mis. Australia — Sydney",
+    en: "Empty = file name. Used for one file only.",
+    id: "Kosong = nama file. Hanya dipakai untuk satu file.",
   },
   pasteInstead: {
     en: "File picker not working? Paste the config instead",
@@ -795,7 +807,7 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     en: "Pasted configs go through the same strict parser and encrypted storage. The text is never logged.",
     id: "Config tempelan melewati parser ketat dan penyimpanan terenkripsi yang sama. Teksnya tidak pernah dicatat.",
   },
-  chooseConf: { en: "Choose .conf file…", id: "Pilih file .conf…" },
+  chooseConf: { en: "Choose .conf files…", id: "Pilih file .conf…" },
   importPasted: { en: "Import pasted config", id: "Impor config tempelan" },
   cannotImportYet: {
     en: "{name} cannot be imported yet — see the note in the guide.",
@@ -2021,6 +2033,10 @@ export function plainErrorText(error: unknown): string {
   const waitDelay = raw.match(
     /too many wrong attempts[^0-9]*(\d+)\s*s\b/i);
   if (waitDelay) return t("lockWaitDelay", { seconds: waitDelay[1] });
+  if (/^too many files at once\./i.test(raw)) return t("errTooManyFiles");
+  if (/^the limit of \d+ vpn profiles is reached/i.test(raw)) {
+    return t("errProfileLimit");
+  }
   const wgDuplicate = raw.match(WGCONF_DUPLICATE);
   if (wgDuplicate) return t("errWgConfDuplicate", { name: wgDuplicate[1] });
   if (WGCONF_ERROR.test(raw)) {
@@ -2066,6 +2082,13 @@ export function plainBackendText(text: unknown): string {
   if ((m = raw.match(
       /^reconnecting automatically \(attempt (\d+) of (\d+)\)/i))) {
     return t("msgReconnectingAttempt", { attempt: m[1], total: m[2] });
+  }
+  if ((m = raw.match(
+      /^reconnecting through another server in the same country: “(.+?)”\. /i))) {
+    return t("msgFailover", { name: m[1] });
+  }
+  if ((m = raw.match(/^none of the (\d+) servers in this country/i))) {
+    return t("msgFailoverExhausted", { n: m[1] });
   }
   if ((m = raw.match(/automatic reconnect gave up after (\d+) attempts/i))) {
     return t("msgReconnectGaveUp", { total: m[1] });

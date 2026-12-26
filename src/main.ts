@@ -5,6 +5,7 @@ import { applyStaticI18n, plainBackendText, plainErrorText, setUiLanguage, t, ui
 import {
   chimeChoiceFromStorage, copyTextToClipboard, initRoomchat, playChime,
 } from "./roomchat";
+import { groupByCountry, nextServer } from "./vpn-countries";
 import { shouldShowWhatsNew, WHATS_NEW_VERSION } from "./whatsnew";
 import { ANNOUNCEMENT_JOIN_URL, ANNOUNCEMENT_SECTIONS } from "./announcement";
 import {
@@ -101,6 +102,8 @@ interface VpnProfileMeta {
   endpointHost: string;
   endpointPort: number;
   needsReimport: boolean;
+  /** Exit country code; null when the profile name does not say. */
+  country: string | null;
 }
 
 type RoutePref =
@@ -163,6 +166,7 @@ interface Snapshot {
   activeAccountId: string | null;
   profiles: VpnProfileMeta[];
   selectedProfileId: string | null;
+  autoFailover: boolean;
   route: RoutePref;
   /** Turning no-VPN mode off restores a remembered previous route. */
   canRestorePreviousRoute?: boolean;
@@ -1611,7 +1615,25 @@ function render(snap: Snapshot, force = false) {
     option.textContent = t("noProfileYet");
     select.appendChild(option);
   }
-  for (const profile of snap.profiles) {
+  // Country first, then only that country's servers.
+  const groups = groupByCountry(snap.profiles, uiLanguage(), t("unknownCountry"));
+  const group =
+    groups.find((g) => g.profiles.some((p) => p.id === snap.selectedProfileId)) ?? groups[0];
+  const countrySelect = $<HTMLSelectElement>("country-select");
+  const countryWasFocused = document.activeElement === countrySelect;
+  countrySelect.innerHTML = "";
+  for (const g of groups) {
+    const option = document.createElement("option");
+    option.value = g.code;
+    option.textContent = `${g.label} (${g.profiles.length})`;
+    option.selected = g === group;
+    countrySelect.appendChild(option);
+  }
+  $("country-box").classList.toggle("hidden", groups.length === 0);
+  if (countryWasFocused) countrySelect.focus();
+  $("next-server").classList.toggle(
+    "hidden", !nextServer(snap.profiles, snap.selectedProfileId));
+  for (const profile of group?.profiles ?? []) {
     const option = document.createElement("option");
     option.value = profile.id;
     option.textContent = `${profile.name} · ${providerName(providerById(profile.provider), uiLanguage())}${profile.needsReimport ? t("needsReimportSuffix") : ""}`;
@@ -1777,6 +1799,7 @@ function render(snap: Snapshot, force = false) {
   // slam it shut mid-tour (spotlight would point at nothing).
   if (tourIndex < 0) sidebarOpenPref = snap.sidebarOpen;
   syncDrawer();
+  setChecked("set-auto-failover", snap.autoFailover);
   setChecked("set-notifications", snap.notificationsEnabled);
   setChecked("set-notification-sound", snap.notificationSound);
   const startupNote = $("startup-error-note");
@@ -1877,6 +1900,30 @@ function providerGuideHtml(providerId: string): string {
     </details>`;
 }
 
+interface BatchImportResult {
+  saved: string[];
+  skipped: string[];
+  failed: { file: string; reason: string }[];
+}
+
+function showBatchImportResult(result: BatchImportResult) {
+  const failed = result.failed.length
+    ? `<p>${t("batchFailed")}</p><ul>${result.failed
+        .map((f) => `<li><strong>${escapeHtml(f.file)}</strong>: ${escapeHtml(plainErrorText(f.reason))}</li>`)
+        .join("")}</ul>`
+    : "";
+  const skipped = result.skipped.length
+    ? `<p>${t("batchSkipped", { names: escapeHtml(result.skipped.join(", ")) })}</p>`
+    : "";
+  showModal({
+    title: t("batchImportTitle"),
+    bodyHtml: `<p>${t("batchSaved", { n: String(result.saved.length) })}</p>${skipped}${failed}`,
+    okLabel: "OK",
+    cancelLabel: null,
+    onOk: async () => {},
+  });
+}
+
 function showImportFlow(target?: VpnProfileMeta) {
   const options = PROVIDERS.map(
     (p) =>
@@ -1907,25 +1954,34 @@ function showImportFlow(target?: VpnProfileMeta) {
         toast(t("cannotImportYet", { name: providerName(provider, uiLanguage()) }));
         return false;
       }
-      const name =
-        $<HTMLInputElement>("import-name").value.trim() ||
-        t("profileSuffix", { name: providerName(provider, uiLanguage()) });
+      const typedName = $<HTMLInputElement>("import-name").value.trim();
       const pasted = $<HTMLTextAreaElement>("import-paste").value.trim();
       if (pasted) {
         await invoke("import_profile_text", {
           provider: providerId,
-          name,
+          name: typedName ||
+            t("profileSuffix", { name: providerName(provider, uiLanguage()) }),
           text: pasted,
           profileId: target?.id ?? null,
         });
         toast(target ? t("reimportedToast") : t("importedToast"));
         return;
       }
-      const path = await invoke<string | null>("pick_conf_file");
-      if (!path) {
+      const paths = await invoke<string[]>("pick_conf_files", { multiple: !target });
+      if (paths.length === 0) {
         toast(t("noFileChosen"));
         return false;
       }
+      if (paths.length > 1) {
+        showBatchImportResult(
+          await invoke<BatchImportResult>("import_profiles", { provider: providerId, paths }));
+        return;
+      }
+      const path = paths[0];
+      // Default to the file name: providers put the country there
+      // ("JP-FREE-1.conf"), and the country picker reads it back.
+      const name = typedName ||
+        (path.split(/[\\/]/).pop() ?? "").replace(/\.(conf|txt)$/i, "");
       await invoke("import_profile", {
         provider: providerId,
         name,
@@ -5158,6 +5214,35 @@ function wireEvents() {
       fail(error);
     }
   });
+
+  const selectServer = async (profileId: string | undefined) => {
+    if (!profileId) return;
+    try {
+      await invoke("select_profile", { profileId });
+    } catch (error) {
+      fail(error);
+      if (snapshot) render(snapshot);
+    }
+  };
+  $("country-select").addEventListener("change", async (event) => {
+    const code = (event.target as HTMLSelectElement).value;
+    const servers = snapshot?.profiles.filter((p) => (p.country ?? "") === code) ?? [];
+    await selectServer((servers.find((p) => !p.needsReimport) ?? servers[0])?.id);
+  });
+  busyClick("next-server", async () => {
+    await selectServer(
+      nextServer(snapshot?.profiles ?? [], snapshot?.selectedProfileId ?? null)?.id);
+  });
+  $("set-auto-failover").addEventListener("change", () => serializeSettings(async () => {
+    try {
+      await invoke("set_auto_failover", {
+        enabled: $<HTMLInputElement>("set-auto-failover").checked,
+      });
+    } catch (error) {
+      fail(error);
+      if (snapshot) render(snapshot, true);
+    }
+  }));
 
   $("version-note").addEventListener("click", showDiagnostics);
   $("import-profile").addEventListener("click", () => showImportFlow());

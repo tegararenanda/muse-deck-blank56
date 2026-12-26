@@ -152,8 +152,17 @@
         <button id="vpn-switch" class="switch" role="switch" aria-checked="false" data-i18n-aria="vpnSwitchLabel" aria-label="Turn VPN on or off"><span class="thumb"></span></button>
       </div>
 
-      <label class="field-label" for="profile-select" data-i18n="vpnProfile">VPN location / profile</label>
+      <div id="country-box" class="hidden">
+        <label class="field-label" for="country-select" data-i18n="vpnCountry">VPN country</label>
+        <select id="country-select"></select>
+      </div>
+      <label class="field-label" for="profile-select" data-i18n="vpnProfile">VPN server / profile</label>
       <select id="profile-select"></select>
+      <button id="next-server" class="btn btn-secondary btn-block hidden" data-i18n="nextServer">Switch server in this country</button>
+      <label class="check-row" for="set-auto-failover">
+        <input id="set-auto-failover" type="checkbox" checked>
+        <span data-i18n="autoFailover">If a server fails, try my other servers in the same country</span>
+      </label>
       <div class="row-gap">
         <button id="import-profile" class="btn btn-secondary" data-i18n="importConf">Import .conf</button>
         <button id="profile-help" class="btn btn-ghost" data-i18n="howToConf">How to get a .conf</button>

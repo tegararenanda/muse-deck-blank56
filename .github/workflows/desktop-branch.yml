@@ -1,0 +1,87 @@
+# Tests and a Windows installer for desktop feature branches. ci.yml
+# only runs on main and pull requests, and its first failing step hides
+# every later one; here each check reports on its own.
+name: Desktop branch
+
+on:
+  push:
+    branches: ["feat/desktop-**"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev patchelf
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm run fetch:engines
+      - name: Node regression tests
+        run: |
+          failed=0
+          for f in tests/*.test.mjs; do
+            if ! node "$f" > /tmp/out 2>&1; then
+              failed=1
+              cat /tmp/out
+              echo "::error title=$f::$(grep -m1 Error /tmp/out | cut -c1-300)"
+            fi
+          done
+          exit $failed
+      - name: cargo fmt
+        if: ${{ !cancelled() }}
+        working-directory: src-tauri
+        run: cargo fmt --check > /tmp/out 2>&1 || { cat /tmp/out; echo "::error title=fmt::$(head -c 3500 /tmp/out | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')"; exit 1; }
+      - name: cargo clippy
+        if: ${{ !cancelled() }}
+        working-directory: src-tauri
+        run: cargo clippy --all-targets -- -D warnings > /tmp/out 2>&1 || { cat /tmp/out; echo "::error title=clippy::$(grep -A14 -E '^(error|warning)' /tmp/out | head -c 3500 | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')"; exit 1; }
+      - name: cargo test
+        if: ${{ !cancelled() }}
+        working-directory: src-tauri
+        run: |
+          cargo test > /tmp/out 2>&1 && ok=1 || ok=0
+          cat /tmp/out
+          if [ $ok = 1 ]; then
+            echo "::notice title=cargo test::$(grep -m1 'test result' /tmp/out)"
+          else
+            echo "::error title=cargo test::$(grep -A8 -E '^error|panicked|FAILED' /tmp/out | head -c 3500 | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')"
+            exit 1
+          fi
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      - run: npm run fetch:engines
+      - run: npx tauri build --bundles nsis
+      - uses: actions/upload-artifact@v4
+        with:
+          name: muse-deck-windows
+          if-no-files-found: error
+          path: src-tauri/target/release/bundle/nsis/*.exe

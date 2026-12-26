@@ -16,6 +16,8 @@ All notable changes to Muse Deck. Release downloads and checksums are on
   cannot connect, the next one in the same country is tried. Traffic
   stays blocked meanwhile, the exit never moves to another country,
   and the setting can be turned off.
+- **Windows "Text size" above 100%** no longer makes the Muse page
+  too small and cover the edge of the sidebar.
 
 ## v0.5.0
 

@@ -5882,6 +5882,7 @@ function wireEvents() {
           y: rect.y,
           width: rect.width,
           height: rect.height,
+          pixelRatio: window.devicePixelRatio,
         });
       } catch {
         // Bounds are best-effort; the next resize retries.

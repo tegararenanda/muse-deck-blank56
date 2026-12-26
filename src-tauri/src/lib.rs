@@ -5896,6 +5896,19 @@ async fn set_theme(app: AppHandle, theme: String) -> Result<Snapshot, String> {
     Ok(snapshot(&app))
 }
 
+/// How many logical window pixels one CSS pixel of the shell covers.
+/// WebView2 multiplies the page scale by the Windows "Text size"
+/// setting, which the window's own scale factor leaves out: at 110%
+/// the account view came out too small and covered the sidebar edge.
+fn css_to_logical(pixel_ratio: f64, window_scale: f64) -> f64 {
+    let ratio = pixel_ratio / window_scale;
+    if ratio.is_finite() && (0.25..=5.0).contains(&ratio) {
+        ratio
+    } else {
+        1.0
+    }
+}
+
 /// Clamp account-webview bounds inside the window and below/right of
 /// the shell chrome. The frontend reports the placeholder rect in CSS
 /// pixels; if the shell viewport ever disagrees with the visible
@@ -6157,16 +6170,32 @@ async fn set_view_bounds(
     y: f64,
     width: f64,
     height: f64,
+    pixel_ratio: f64,
 ) -> Result<(), String> {
-    let (inner_w, inner_h) = app
+    let (inner_w, inner_h, scale) = app
         .get_window("main")
         .and_then(|w| {
             let size = w.inner_size().ok()?;
             let scale = w.scale_factor().unwrap_or(1.0);
-            Some((size.width as f64 / scale, size.height as f64 / scale))
+            let width = size.width as f64 / scale;
+            let height = size.height as f64 / scale;
+            Some((width, height, scale))
         })
-        .unwrap_or((1280.0, 800.0));
-    let bounds = clamp_bounds(x, y, width, height, inner_w, inner_h);
+        .unwrap_or((1280.0, 800.0, pixel_ratio));
+    // Only WebView2 is known to apply a text scale of its own.
+    let css = if cfg!(target_os = "windows") {
+        css_to_logical(pixel_ratio, scale)
+    } else {
+        1.0
+    };
+    let bounds = clamp_bounds(
+        x * css,
+        y * css,
+        width * css,
+        height * css,
+        inner_w,
+        inner_h,
+    );
     {
         let state = app.state::<AppState>();
         *state.bounds.lock().unwrap() = bounds;
@@ -8519,6 +8548,15 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn css_pixels_follow_the_windows_text_size() {
+        // 125% display with 110% text: WebView2 reports 1.375.
+        assert!((css_to_logical(1.375, 1.25) - 1.1).abs() < 1e-9);
+        assert_eq!(css_to_logical(1.25, 1.25), 1.0);
+        assert_eq!(css_to_logical(f64::NAN, 1.25), 1.0);
+        assert_eq!(css_to_logical(1.0, 0.0), 1.0);
+    }
 
     #[test]
     fn bounds_never_cover_chrome_or_leave_window() {
